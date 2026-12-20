@@ -28,7 +28,16 @@ MAPS = {"stickland", "frostbite", "harbor"}
 DIFFICULTIES = {"veryeasy", "easy", "medium", "hard", "impossible"}
 MAX_PLAYERS = 8
 MAX_LOBBIES = 200
-MAX_MESSAGE = 32 * 1024   # a connection offer is a few KB
+MAX_MESSAGE = 70 * 1024   # a connection offer is a few KB; relayed game data is a little more
+
+# The relay: for a player whose network blocks direct connections, the game data goes
+# through here instead. Frames are passed on as they are, never opened, to cost as little
+# as possible. Render's free plan allows a limited amount of outgoing data a month, and
+# going over would stop the whole server, so relaying switches itself off at a budget.
+RELAY_MB = int(os.environ.get("RELAY_MB", "4000"))   # per run of the server (Render allows 5000 a month)
+RELAY_FRAME = 64_000            # biggest frame passed on
+RELAY_BACKLOG = 256_000         # a receiver this far behind has its newest frames dropped
+RELAY_RATE = 300_000            # bytes a second any one sender may relay
 
 accounts = {}   # lowercase name -> {"name", "salt", "hash"}
 sessions = {}   # token -> (name, when it was made)
@@ -190,6 +199,53 @@ async def send(ws, message):
         pass   # they have gone; their own handler cleans up
 
 
+relay_used = 0   # bytes passed on so far
+
+
+def backed_up(ws):
+    """Is this connection too far behind to be worth sending to?"""
+    try:
+        return ws._writer.transport.get_write_buffer_size() > RELAY_BACKLOG
+    except AttributeError:
+        return False
+
+
+async def relay(lobby, peer_id, ws, text, meter):
+    """Pass a game frame between the host and one guest: "~" + channel (s or c) + payload.
+    A guest sends "~s..." and the host hears "~s<guest>|..."; the host sends "~s<guest>|..."."""
+    global relay_used
+    if lobby is None or len(text) > RELAY_FRAME or len(text) < 2 or text[1] not in "sc":
+        return
+    now = time.monotonic()
+    if now - meter[0] > 1:
+        meter[0], meter[1] = now, 0
+    meter[1] += len(text)
+    if meter[1] > RELAY_RATE:
+        return   # one sender cannot use up the budget
+    if lobby["ws"] is ws:
+        cut = text.find("|")
+        guest = lobby["guests"].get(int(text[2:cut])) if 2 < cut < 8 and text[2:cut].isdigit() else None
+        if not guest:
+            return
+        target, frame = guest[0], text[:2] + text[cut + 1:]
+    elif peer_id is not None:
+        target, frame = lobby["ws"], f"{text[:2]}{peer_id}|{text[2:]}"
+    else:
+        return
+    if relay_used >= RELAY_MB * 1_000_000:
+        if peer_id not in lobby.setdefault("warned", set()):
+            lobby["warned"].add(peer_id)
+            await send(ws, {"type": "relay_full"})
+        return
+    if backed_up(target):
+        return
+    relay_used += len(frame)
+    try:
+        await target.send_str(frame)
+    except (ConnectionError, RuntimeError):
+        pass
+
+
 async def hand_over(lobby):
     peer_id = min(lobby["guests"])
     ws, name = lobby["guests"].pop(peer_id)
@@ -225,6 +281,7 @@ async def signaling(request):
     ws = web.WebSocketResponse(heartbeat=25, max_msg_size=MAX_MESSAGE)
     await ws.prepare(request)
     name = lobby = peer_id = None
+    meter = [0.0, 0]   # when this sender's current second began, and what it has relayed in it
     try:
         # The token comes as the first message so it never appears in a URL or log.
         first = await ws.receive_json(timeout=10)
@@ -236,6 +293,9 @@ async def signaling(request):
 
         async for message in ws:
             if message.type != WSMsgType.TEXT:
+                continue
+            if message.data[:1] == "~":
+                await relay(lobby, peer_id, ws, message.data, meter)
                 continue
             data = json.loads(message.data)
             kind = data.get("type")
@@ -309,7 +369,7 @@ async def cors(request, handler):
 
 
 async def health(request):
-    return web.json_response({"ok": True, "lobbies": len(lobbies)})
+    return web.json_response({"ok": True, "lobbies": len(lobbies), "relayed_mb": round(relay_used / 1_000_000, 1)})
 
 
 def make_app():

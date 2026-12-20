@@ -28,3 +28,9 @@ account in each, create a lobby in one and join it in the other.
 
 Players connect directly using a public STUN server. Some networks block that; they
 need a TURN relay, added to `iceServers` in `kravix/js/config.js`.
+
+## Relay
+
+Players connect to the host directly (WebRTC). A player whose network blocks that, or whose browser has no WebRTC, falls back to a relay through this server, so the game still works. Only that player uses it; everyone else stays direct. One relayed player uses roughly 55 MB an hour.
+
+Render's free plan allows 5 GB of outgoing data a month and stops the whole service if you go over, so the relay switches itself off after `RELAY_MB` megabytes per run of the server (default 4000). Set `RELAY_MB` in Render's environment settings to change it. `GET /` shows `relayed_mb` so far.
