@@ -1,0 +1,30 @@
+# Kravix server
+
+Accounts, the public lobby list and WebRTC signaling for Kravix. Game traffic goes
+between players' browsers, not through here.
+
+## Run it on your computer
+
+Install Python 3.10 or newer, then in this folder:
+
+    py -m pip install -r requirements.txt
+    py server.py
+
+It listens on http://localhost:8080, which is what the game uses by default
+(`kravix/js/config.js`). Open `kravix/index.html` in two browser windows, make an
+account in each, create a lobby in one and join it in the other.
+
+## Put it on Render (when you are ready)
+
+- Web service, build `pip install -r requirements.txt`, start `python server.py`.
+- Set the server address in `kravix/js/config.js` to the Render URL (`https://...`).
+- **Keeping accounts.** Render's free disk is wiped on every deploy or restart.
+  Set `MONGODB_URI` to a MongoDB connection address (the free Atlas tier is enough)
+  and accounts are kept in its `kravix` database. Never put that address in the code.
+  Without it, accounts go in a file under `DATA_DIR`.
+- Run one instance only: lobbies and logins are kept in memory.
+
+## Connections that fail
+
+Players connect directly using a public STUN server. Some networks block that; they
+need a TURN relay, added to `iceServers` in `kravix/js/config.js`.

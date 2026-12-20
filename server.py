@@ -1,0 +1,317 @@
+"""Kravix multiplayer server: accounts, the public lobby list and WebRTC signaling.
+
+No game traffic goes through here. The lobby's host runs the game connection in
+their browser; this server only introduces players to each other.
+"""
+import asyncio
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import time
+from pathlib import Path
+
+from aiohttp import WSMsgType, web
+
+DATA_DIR = Path(os.environ.get("DATA_DIR") or Path(__file__).parent / "data")
+ACCOUNTS_FILE = DATA_DIR / "accounts.json"
+# Set this to keep accounts in MongoDB, so they survive restarts and updates.
+MONGO_URI = os.environ.get("MONGODB_URI", "").strip()
+
+USERNAME = re.compile(r"[A-Za-z0-9_]{3,20}")
+PASSWORD_MIN, PASSWORD_MAX = 8, 128
+HASH_ROUNDS = 600_000
+SESSION_TTL = 7 * 24 * 60 * 60
+MAPS = {"stickland", "frostbite", "harbor"}
+DIFFICULTIES = {"veryeasy", "easy", "medium", "hard", "impossible"}
+MAX_PLAYERS = 8
+MAX_LOBBIES = 200
+MAX_MESSAGE = 32 * 1024   # a connection offer is a few KB
+
+accounts = {}   # lowercase name -> {"name", "salt", "hash"}
+sessions = {}   # token -> (name, when it was made)
+lobbies = {}    # lobby id -> lobby
+hits = {}       # rate limit key -> times of recent attempts
+database = None   # the MongoDB collection of accounts, or None to use the file
+
+
+# ---------------------------------------------------------------- accounts
+
+async def load_accounts(app=None):
+    """Runs before the server takes requests. If the database cannot be read the
+    server does not start, rather than quietly carrying on without the accounts."""
+    global database
+    accounts.clear()
+    if MONGO_URI:
+        from pymongo import AsyncMongoClient   # only needed with a database
+        # Its own database, so it can share a cluster with another project.
+        database = AsyncMongoClient(MONGO_URI)["kravix"]["accounts"]
+        async for doc in database.find({}):
+            accounts[doc["_id"]] = {key: doc[key] for key in ("name", "salt", "hash")}
+        print(f"Accounts are in MongoDB ({len(accounts)} loaded)")
+    else:
+        database = None
+        if ACCOUNTS_FILE.exists():
+            accounts.update(json.loads(ACCOUNTS_FILE.read_text("utf-8")))
+        print(f"Accounts are in {ACCOUNTS_FILE} ({len(accounts)} loaded)")
+
+
+async def save_account(key):
+    if database is not None:
+        await database.insert_one({"_id": key, **accounts[key]})
+    else:
+        save_accounts()
+
+
+def save_accounts():
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    temp = ACCOUNTS_FILE.with_suffix(".tmp")
+    temp.write_text(json.dumps(accounts), "utf-8")
+    temp.replace(ACCOUNTS_FILE)   # never leaves a half-written file
+
+
+async def hash_password(password, salt):
+    # Slow on purpose, so it runs off the event loop.
+    digest = await asyncio.get_running_loop().run_in_executor(
+        None, hashlib.pbkdf2_hmac, "sha256", password.encode(), bytes.fromhex(salt), HASH_ROUNDS)
+    return digest.hex()
+
+
+def client_ip(request):
+    # Render's proxy appends the real address to the end of this header.
+    forwarded = request.headers.get("X-Forwarded-For", "").split(",")[-1].strip()
+    return forwarded or request.remote or "unknown"
+
+
+def too_many(key, limit, seconds):
+    now = time.time()
+    if len(hits) > 10_000:
+        hits.clear()
+    recent = [t for t in hits.get(key, []) if now - t < seconds]
+    recent.append(now)
+    hits[key] = recent
+    return len(recent) > limit
+
+
+def new_session(name):
+    now = time.time()
+    for token, (_, born) in list(sessions.items()):
+        if now - born > SESSION_TTL:
+            del sessions[token]
+    token = secrets.token_urlsafe(32)
+    sessions[token] = (name, now)
+    return token
+
+
+def user_for(token):
+    if not isinstance(token, str):
+        return None
+    name, born = sessions.get(token, (None, 0))
+    return name if time.time() - born < SESSION_TTL else None
+
+
+def error(message, status=400):
+    return web.json_response({"error": message}, status=status)
+
+
+async def read_credentials(request):
+    try:
+        data = await request.json()
+        name, password = data["username"], data["password"]
+    except (ValueError, KeyError, TypeError):
+        return None, None
+    if not isinstance(name, str) or not isinstance(password, str):
+        return None, None
+    return name.strip(), password
+
+
+async def register(request):
+    if too_many("register|" + client_ip(request), 5, 600):
+        return error("Too many new accounts. Try again later.", 429)
+    name, password = await read_credentials(request)
+    if name is None or not USERNAME.fullmatch(name):
+        return error("Usernames are 3 to 20 letters, numbers or _")
+    if not PASSWORD_MIN <= len(password) <= PASSWORD_MAX:
+        return error(f"Passwords are {PASSWORD_MIN} to {PASSWORD_MAX} characters")
+    salt = secrets.token_hex(16)
+    digest = await hash_password(password, salt)
+    # Checked after the slow hash, so two requests cannot both take one name.
+    if name.lower() in accounts:
+        return error("That username is taken", 409)
+    key = name.lower()
+    accounts[key] = {"name": name, "salt": salt, "hash": digest}   # holds the name while saving
+    try:
+        await save_account(key)
+    except Exception as problem:
+        del accounts[key]
+        print(f"Could not save an account: {type(problem).__name__}")
+        return error("Could not create the account. Try again in a moment.", 503)
+    return web.json_response({"token": new_session(name), "username": name})
+
+
+async def login(request):
+    if too_many("login|" + client_ip(request), 10, 60):
+        return error("Too many login attempts. Try again in a minute.", 429)
+    name, password = await read_credentials(request)
+    if name is None or len(password) > PASSWORD_MAX:
+        return error("Username and password required")
+    account = accounts.get(name.lower())
+    if not account or not hmac.compare_digest(await hash_password(password, account["salt"]), account["hash"]):
+        return error("Wrong username or password", 401)
+    return web.json_response({"token": new_session(account["name"]), "username": account["name"]})
+
+
+async def logout(request):
+    sessions.pop(request.headers.get("Authorization", ""), None)
+    return web.json_response({"ok": True})
+
+
+# ---------------------------------------------------------------- lobbies and signaling
+# A lobby exists exactly as long as its host's WebSocket is open.
+
+def public_info(lobby):
+    return {
+        "ping": lobby.get("ping"),   # the host's round trip to this server, in ms
+        "id": lobby["id"], "name": lobby["name"], "host": lobby["host"], "map": lobby["map"],
+        "players": 1 + len(lobby["guests"]), "max": MAX_PLAYERS,
+    }
+
+
+async def list_lobbies(request):
+    return web.json_response({"lobbies": [public_info(l) for l in lobbies.values()]})
+
+
+async def send(ws, message):
+    try:
+        await ws.send_json(message)
+    except (ConnectionError, RuntimeError):
+        pass   # they have gone; their own handler cleans up
+
+
+def make_lobby(data, name, ws):
+    title = data.get("name")
+    title = " ".join(title.split())[:40] if isinstance(title, str) else ""
+    rules = data.get("rules") if isinstance(data.get("rules"), dict) else {}
+    difficulty = rules.get("difficulty")
+    map_id = data.get("map")
+    if not isinstance(map_id, str) or map_id not in MAPS:
+        return None
+    return {
+        "id": secrets.token_hex(4), "name": title or f"{name}'s game", "host": name, "ws": ws, "map": map_id,
+        "rules": {
+            "npcs": rules.get("npcs") is not False,
+            "police": rules.get("police") is not False,
+            "difficulty": difficulty if isinstance(difficulty, str) and difficulty in DIFFICULTIES else "easy",
+        },
+        "guests": {},   # peer id -> (websocket, name)
+        "next_id": 1,   # the host is 0
+    }
+
+
+async def signaling(request):
+    ws = web.WebSocketResponse(heartbeat=25, max_msg_size=MAX_MESSAGE)
+    await ws.prepare(request)
+    name = lobby = peer_id = None
+    try:
+        # The token comes as the first message so it never appears in a URL or log.
+        first = await ws.receive_json(timeout=10)
+        name = user_for(first.get("token"))
+        if not name:
+            await send(ws, {"type": "error", "message": "Please log in again"})
+            return ws
+        await send(ws, {"type": "ready"})
+
+        async for message in ws:
+            if message.type != WSMsgType.TEXT:
+                continue
+            data = json.loads(message.data)
+            kind = data.get("type")
+
+            if kind == "ping":
+                await send(ws, {"type": "pong", "t": data.get("t")})
+
+            elif kind == "latency" and lobby is not None and peer_id == 0:
+                ms = data.get("ms")
+                if isinstance(ms, int) and 0 <= ms < 10_000:
+                    lobby["ping"] = ms
+
+            elif kind == "host" and lobby is None:
+                made = make_lobby(data, name, ws)
+                if not made or len(lobbies) >= MAX_LOBBIES or any(l["host"] == name for l in lobbies.values()):
+                    await send(ws, {"type": "error", "message": "Could not create the lobby (are you already hosting one?)"})
+                    continue
+                lobby, peer_id = made, 0
+                lobbies[lobby["id"]] = lobby
+                await send(ws, {"type": "hosting", "id": lobby["id"], "map": lobby["map"], "rules": lobby["rules"]})
+
+            elif kind == "join" and lobby is None:
+                found = lobbies.get(str(data.get("id")))
+                if not found or 1 + len(found["guests"]) >= MAX_PLAYERS:
+                    await send(ws, {"type": "error", "message": "That lobby is full" if found else "That lobby has closed"})
+                    continue
+                lobby, peer_id = found, found["next_id"]
+                lobby["next_id"] += 1
+                lobby["guests"][peer_id] = (ws, name)
+                await send(ws, {"type": "joined", "you": peer_id, "host": lobby["host"],
+                                "map": lobby["map"], "rules": lobby["rules"]})
+                await send(lobby["ws"], {"type": "peer", "id": peer_id, "name": name})
+
+            elif kind == "signal" and lobby is not None and lobbies.get(lobby["id"]) is lobby:
+                # Guests may only talk to the host; the host says which guest.
+                if peer_id == 0:
+                    to = data.get("to")
+                    guest = lobby["guests"].get(to) if isinstance(to, int) else None
+                    if guest:
+                        await send(guest[0], {"type": "signal", "data": data.get("data")})
+                else:
+                    await send(lobby["ws"], {"type": "signal", "from": peer_id, "data": data.get("data")})
+    except (asyncio.TimeoutError, ValueError, TypeError, AttributeError):
+        pass   # a silent or garbled client: drop it
+    finally:
+        if lobby is not None and peer_id == 0:
+            lobbies.pop(lobby["id"], None)
+            for guest, _ in list(lobby["guests"].values()):
+                await send(guest, {"type": "closed"})
+                await guest.close()
+        elif lobby is not None:
+            lobby["guests"].pop(peer_id, None)
+            if lobbies.get(lobby["id"]) is lobby:
+                await send(lobby["ws"], {"type": "left", "id": peer_id})
+        await ws.close()
+    return ws
+
+
+# ---------------------------------------------------------------- app
+
+@web.middleware
+async def cors(request, handler):
+    # Any origin is allowed (the game can be opened straight from a file). This is
+    # safe because logins use a token the page sends itself, never cookies.
+    response = web.Response() if request.method == "OPTIONS" else await handler(request)
+    if not response.prepared:
+        response.headers["Access-Control-Allow-Origin"] = "*"
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+        response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    return response
+
+
+async def health(request):
+    return web.json_response({"ok": True, "lobbies": len(lobbies)})
+
+
+def make_app():
+    app = web.Application(middlewares=[cors], client_max_size=4096)
+    app.on_startup.append(load_accounts)
+    app.router.add_get("/", health)
+    app.router.add_post("/api/register", register)
+    app.router.add_post("/api/login", login)
+    app.router.add_post("/api/logout", logout)
+    app.router.add_get("/api/lobbies", list_lobbies)
+    app.router.add_get("/ws", signaling)
+    return app
+
+
+if __name__ == "__main__":
+    web.run_app(make_app(), port=int(os.environ.get("PORT", 8080)))
