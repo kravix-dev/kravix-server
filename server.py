@@ -169,7 +169,7 @@ async def logout(request):
 
 
 # ---------------------------------------------------------------- lobbies and signaling
-# A lobby exists exactly as long as its host's WebSocket is open.
+# A lobby lasts while anyone is in it: if the host goes, the longest-standing guest takes over.
 
 def public_info(lobby):
     return {
@@ -188,6 +188,17 @@ async def send(ws, message):
         await ws.send_json(message)
     except (ConnectionError, RuntimeError):
         pass   # they have gone; their own handler cleans up
+
+
+async def hand_over(lobby):
+    peer_id = min(lobby["guests"])
+    ws, name = lobby["guests"].pop(peer_id)
+    lobby.update(ws=ws, host=name, ping=None)
+    others = lobby["guests"]
+    # The new host hears first, so it is ready before anyone tries to connect to it.
+    await send(ws, {"type": "promote", "guests": [{"id": i, "name": n} for i, (_, n) in others.items()]})
+    for guest, _ in list(others.values()):
+        await send(guest, {"type": "rehost", "host": name})
 
 
 def make_lobby(data, name, ws):
@@ -232,7 +243,7 @@ async def signaling(request):
             if kind == "ping":
                 await send(ws, {"type": "pong", "t": data.get("t")})
 
-            elif kind == "latency" and lobby is not None and peer_id == 0:
+            elif kind == "latency" and lobby is not None and lobby["ws"] is ws:
                 ms = data.get("ms")
                 if isinstance(ms, int) and 0 <= ms < 10_000:
                     lobby["ping"] = ms
@@ -260,7 +271,7 @@ async def signaling(request):
 
             elif kind == "signal" and lobby is not None and lobbies.get(lobby["id"]) is lobby:
                 # Guests may only talk to the host; the host says which guest.
-                if peer_id == 0:
+                if lobby["ws"] is ws:
                     to = data.get("to")
                     guest = lobby["guests"].get(to) if isinstance(to, int) else None
                     if guest:
@@ -270,11 +281,11 @@ async def signaling(request):
     except (asyncio.TimeoutError, ValueError, TypeError, AttributeError):
         pass   # a silent or garbled client: drop it
     finally:
-        if lobby is not None and peer_id == 0:
-            lobbies.pop(lobby["id"], None)
-            for guest, _ in list(lobby["guests"].values()):
-                await send(guest, {"type": "closed"})
-                await guest.close()
+        if lobby is not None and lobby["ws"] is ws:
+            if lobby["guests"]:
+                await hand_over(lobby)
+            else:
+                lobbies.pop(lobby["id"], None)
         elif lobby is not None:
             lobby["guests"].pop(peer_id, None)
             if lobbies.get(lobby["id"]) is lobby:
