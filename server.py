@@ -369,7 +369,8 @@ async def cors(request, handler):
 
 
 async def health(request):
-    return web.json_response({"ok": True, "lobbies": len(lobbies), "relayed_mb": round(relay_used / 1_000_000, 1)})
+    players = sum(1 + len(lobby["guests"]) for lobby in lobbies.values())   # everyone in a lobby right now
+    return web.json_response({"ok": True, "players": players, "lobbies": len(lobbies), "relayed_mb": round(relay_used / 1_000_000, 1)})
 
 
 def make_app():
