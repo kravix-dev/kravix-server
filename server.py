@@ -39,7 +39,11 @@ RELAY_FRAME = 64_000            # biggest frame passed on
 RELAY_BACKLOG = 256_000         # a receiver this far behind has its newest frames dropped
 RELAY_RATE = 300_000            # bytes a second any one sender may relay
 
-accounts = {}   # lowercase name -> {"name", "salt", "hash"}
+MAX_FRIENDS = 50
+MAX_PENDING = 30   # friend requests waiting, either way round
+SOCIAL = ("friends", "incoming", "outgoing")   # lists of lowercase names, kept with each account
+
+accounts = {}   # lowercase name -> {"name", "salt", "hash", "friends", "incoming", "outgoing"}
 sessions = {}   # token -> (name, when it was made)
 lobbies = {}    # lobby id -> lobby
 hits = {}       # rate limit key -> times of recent attempts
@@ -59,6 +63,7 @@ async def load_accounts(app=None):
         database = AsyncMongoClient(MONGO_URI)["kravix"]["accounts"]
         async for doc in database.find({}):
             accounts[doc["_id"]] = {key: doc[key] for key in ("name", "salt", "hash")}
+            accounts[doc["_id"]].update({key: list(doc.get(key, [])) for key in SOCIAL})
         print(f"Accounts are in MongoDB ({len(accounts)} loaded)")
     else:
         database = None
@@ -72,6 +77,23 @@ async def save_account(key):
         await database.insert_one({"_id": key, **accounts[key]})
     else:
         save_accounts()
+
+
+async def save_social(*keys):
+    """Save the friend lists of these accounts."""
+    if database is not None:
+        for key in keys:
+            await database.update_one({"_id": key}, {"$set": {field: accounts[key][field] for field in SOCIAL}})
+    else:
+        save_accounts()
+
+
+def person(key):
+    """An account, with its friend lists in place (older accounts have none yet)."""
+    account = accounts[key]
+    for field in SOCIAL:
+        account.setdefault(field, [])
+    return account
 
 
 def save_accounts():
@@ -175,6 +197,109 @@ async def login(request):
 async def logout(request):
     sessions.pop(request.headers.get("Authorization", ""), None)
     return web.json_response({"ok": True})
+
+
+# ---------------------------------------------------------------- friends
+
+def friends_payload(key):
+    """Someone's friends (and where they are playing), the requests to them, and the ones they sent."""
+    me = person(key)
+    playing = {}
+    for lobby in lobbies.values():
+        for name in [lobby["host"]] + [n for _, n in lobby["guests"].values()]:
+            playing[name.lower()] = lobby
+
+    def card(other):
+        lobby = playing.get(other)
+        return {"name": accounts[other]["name"], "lobby": public_info(lobby) if lobby else None}
+
+    return {
+        "friends": sorted((card(k) for k in me["friends"] if k in accounts),
+                          key=lambda c: (c["lobby"] is None, c["name"].lower())),
+        "incoming": [accounts[k]["name"] for k in me["incoming"] if k in accounts],
+        "outgoing": [accounts[k]["name"] for k in me["outgoing"] if k in accounts],
+    }
+
+
+def drop(items, value):
+    while value in items:
+        items.remove(value)
+
+
+async def friends_list(request):
+    name = user_for(request.headers.get("Authorization", ""))
+    if not name:
+        return error("Please log in again", 401)
+    return web.json_response(friends_payload(name.lower()))
+
+
+async def friends_act(request):
+    """add, accept, decline or remove. Both sides' lists change together."""
+    name = user_for(request.headers.get("Authorization", ""))
+    if not name:
+        return error("Please log in again", 401)
+    mine = name.lower()
+    if too_many("friends|" + mine, 40, 60):
+        return error("Slow down a little", 429)
+    try:
+        data = await request.json()
+        action, other = data["action"], data["name"].strip()
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return error("Bad request")
+    if action not in ("add", "accept", "decline", "remove"):
+        return error("Bad request")
+    theirs = other.lower()
+    a = person(mine)
+    b = person(theirs) if theirs in accounts else None
+    before = {k: {f: list(person(k)[f]) for f in SOCIAL} for k in (mine, theirs) if k in accounts}
+
+    if action == "add":
+        if theirs == mine:
+            return error("That is you!")
+        if b is None:
+            return error(f"No player called {other[:20]}")
+        if theirs in a["friends"]:
+            return error("You are already friends")
+        if theirs in a["outgoing"]:
+            return error("You already asked them. Wait for them to say yes.")
+        if theirs in a["incoming"]:
+            action = "accept"   # they asked you first, so this makes you friends
+        else:
+            if len(a["outgoing"]) >= MAX_PENDING:
+                return error("You have too many requests waiting")
+            if len(b["incoming"]) >= MAX_PENDING:
+                return error("They have too many requests waiting")
+            a["outgoing"].append(theirs)
+            b["incoming"].append(mine)
+
+    if action == "accept":
+        if b is None or theirs not in a["incoming"]:
+            return error("That request is gone")
+        if len(a["friends"]) >= MAX_FRIENDS or len(b["friends"]) >= MAX_FRIENDS:
+            return error(f"Friend lists are limited to {MAX_FRIENDS}")
+        for x, y in ((a, theirs), (b, mine)):
+            drop(x["incoming"], y)
+            drop(x["outgoing"], y)
+            if y not in x["friends"]:
+                x["friends"].append(y)
+    elif action == "decline":
+        drop(a["incoming"], theirs)
+        if b:
+            drop(b["outgoing"], mine)
+    elif action == "remove":
+        for x, y in ((a, theirs), (b, mine)):
+            if x:
+                for field in SOCIAL:   # a friend, or a request either way (so this also cancels one you sent)
+                    drop(x[field], y)
+
+    try:
+        await save_social(*before)
+    except Exception as problem:
+        for key, lists in before.items():
+            accounts[key].update(lists)
+        print(f"Could not save friends: {type(problem).__name__}")
+        return error("Could not save that. Try again in a moment.", 503)
+    return web.json_response(friends_payload(mine))
 
 
 # ---------------------------------------------------------------- lobbies and signaling
@@ -381,6 +506,8 @@ def make_app():
     app.router.add_post("/api/login", login)
     app.router.add_post("/api/logout", logout)
     app.router.add_get("/api/lobbies", list_lobbies)
+    app.router.add_get("/api/friends", friends_list)
+    app.router.add_post("/api/friends", friends_act)
     app.router.add_get("/ws", signaling)
     return app
 
