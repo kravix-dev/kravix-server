@@ -29,6 +29,19 @@ account in each, create a lobby in one and join it in the other.
 Players connect directly using a public STUN server. Some networks block that; they
 need a TURN relay, added to `iceServers` in `kravix/js/config.js`.
 
+## Networks that block websockets (schools)
+
+Everything the game says to this server normally goes over one websocket. Some networks
+allow ordinary web requests but block websockets, so if the websocket does not come up
+within a few seconds the game carries the same messages in HTTP requests instead
+(`/api/tunnel/open`, `send`, `poll`, `close`). A player sends in batches, and a long poll
+waits for news, so there is about one request a second each way, not one per message.
+Frames a player has not fetched yet are replaced by newer ones about the same thing, and
+answers over a few hundred bytes are gzipped. Each answer also counts about 250 bytes of
+headers against `RELAY_MB`. `GET /` shows `tunnels`, the number of open ones. Tunnels with
+no request for 30 seconds are closed. Set `CONFIG.forceHttp = true` in the game's
+`js/config.js` to try it on any network.
+
 ## Relay
 
 Players connect to the host directly (WebRTC). A player whose network blocks that, or whose browser has no WebRTC, falls back to a relay through this server, so the game still works. Only that player uses it; everyone else stays direct. One relayed player uses roughly 55 MB an hour.

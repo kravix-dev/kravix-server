@@ -39,6 +39,15 @@ RELAY_FRAME = 64_000            # biggest frame passed on
 RELAY_BACKLOG = 256_000         # a receiver this far behind has its newest frames dropped
 RELAY_RATE = 300_000            # bytes a second any one sender may relay
 
+# The HTTP tunnel: a stand-in for the websocket on networks (schools, mostly) that block
+# websockets but allow ordinary web requests. Same messages, carried by two kinds of request.
+TUNNEL_WAIT = 20        # seconds a poll waits for news before answering empty
+TUNNEL_IDLE = 30        # seconds without any request before a tunnel is closed
+TUNNEL_BATCH = 0.1      # game frames wait this long so several travel in one answer
+TUNNEL_OVERHEAD = 250   # bytes of headers counted against the budget for each answer
+MAX_TUNNELS = 400
+MAX_OUTBOX = 600        # frames waiting to be fetched, per tunnel
+
 MAX_FRIENDS = 50
 MAX_PENDING = 30   # friend requests waiting, either way round
 SOCIAL = ("friends", "incoming", "outgoing")   # lists of lowercase names, kept with each account
@@ -329,6 +338,8 @@ relay_used = 0   # bytes passed on so far
 
 def backed_up(ws):
     """Is this connection too far behind to be worth sending to?"""
+    if isinstance(ws, HttpSocket):
+        return ws.backlog > RELAY_BACKLOG
     try:
         return ws._writer.transport.get_write_buffer_size() > RELAY_BACKLOG
     except AttributeError:
@@ -371,6 +382,219 @@ async def relay(lobby, peer_id, ws, text, meter):
         pass
 
 
+tunnels = {}   # tunnel id -> HttpSocket
+
+
+class Frame:
+    """Looks like a websocket message to the lobby code."""
+    type = WSMsgType.TEXT
+
+    def __init__(self, data):
+        self.data = data
+
+
+class HttpSocket:
+    """Acts like a websocket for a player whose messages travel in HTTP requests: they POST
+    what they send, and a long poll fetches what is waiting for them. Frames the player has
+    not fetched yet are replaced by newer ones about the same thing, so a slow player costs
+    nothing extra, and nothing is lost if an answer goes missing (the next poll asks again)."""
+    http = True
+
+    def __init__(self, sid):
+        self.sid = sid
+        self.incoming = asyncio.Queue()
+        self.out = []         # frames the player has not acknowledged
+        self.base = 0         # the number of the first frame in out
+        self.sent = 0         # frames below this number have been answered at least once
+        self.size = 0         # bytes in out
+        self.latest = {}      # what a frame is about -> its number, for replacing it
+        self.waiter = None    # the poll that is waiting, if any
+        self.seq = 0          # the last batch from the player that was taken
+        self.seen = time.monotonic()
+        self.closed = False
+        self.tasks = []
+
+    @property
+    def backlog(self):
+        return self.size
+
+    def push(self, text):
+        if self.closed:
+            return
+        key = None
+        if text[:2] == "~s":   # state frames: only the newest position of each thing matters
+            body, prefix = text[2:], ""
+            if body[:1].isdigit() and "|" in body[:8]:
+                cut = body.index("|") + 1
+                prefix, body = body[:cut], body[cut:]
+            if body.startswith('{"people"'):
+                key = prefix + "people"
+            elif body.startswith('{"id"') and "," in body:
+                key = prefix + body[:body.index(",")]
+            else:
+                key = prefix + "own"
+        if key is not None:
+            at = self.latest.get(key)
+            if at is not None and at >= max(self.sent, self.base) and at - self.base < len(self.out):
+                self.size += len(text) - len(self.out[at - self.base])
+                self.out[at - self.base] = text
+                self.wake()
+                return
+        if len(self.out) >= MAX_OUTBOX:
+            self.size -= len(self.out.pop(0))
+            self.base += 1
+        self.out.append(text)
+        self.size += len(text)
+        if key is not None:
+            self.latest[key] = self.base + len(self.out) - 1
+        self.wake()
+
+    def wake(self):
+        if self.waiter is not None:
+            self.waiter.set()
+
+    def acknowledge(self, upto):
+        count = upto - self.base
+        if 0 < count <= len(self.out):
+            self.size -= sum(len(frame) for frame in self.out[:count])
+            del self.out[:count]
+            self.base = upto
+        self.sent = max(self.sent, self.base)
+
+    def feed(self, seq, frames):
+        self.seen = time.monotonic()
+        if seq <= self.seq:
+            return   # a batch that was already taken (the answer to it went missing)
+        self.seq = seq
+        for frame in frames:
+            self.incoming.put_nowait(Frame(frame))
+
+    # What the lobby code uses, as for a websocket:
+    async def send_json(self, message):
+        self.push(json.dumps(message, separators=(",", ":")))
+
+    async def send_str(self, text):
+        self.push(text)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        item = await self.incoming.get()
+        if item is None:
+            raise StopAsyncIteration
+        return item
+
+    async def receive_json(self, timeout=None):
+        item = await asyncio.wait_for(self.incoming.get(), timeout)
+        if item is None:
+            raise asyncio.TimeoutError
+        return json.loads(item.data)
+
+    async def close(self):
+        if not self.closed:
+            self.closed = True
+            tunnels.pop(self.sid, None)
+            self.wake()
+            self.incoming.put_nowait(None)
+            for task in self.tasks:
+                if task is not asyncio.current_task():
+                    task.cancel()
+
+
+async def watch(sock):
+    """Close a tunnel whose player has stopped asking."""
+    while not sock.closed:
+        await asyncio.sleep(5)
+        if time.monotonic() - sock.seen > TUNNEL_IDLE:
+            await sock.close()
+
+
+async def tunnel_open(request):
+    if too_many("tunnel|" + client_ip(request), 12, 60):
+        return error("Too many connections. Try again shortly.", 429)
+    if len(tunnels) >= MAX_TUNNELS:
+        return error("The server is busy. Try again shortly.", 503)
+    sock = HttpSocket(secrets.token_urlsafe(16))
+    tunnels[sock.sid] = sock
+    sock.tasks = [asyncio.ensure_future(serve(sock)), asyncio.ensure_future(watch(sock))]
+    return web.json_response({"s": sock.sid})
+
+
+def tunnel_for(request):
+    return tunnels.get(request.query.get("s", ""))
+
+
+async def tunnel_send(request):
+    sock = tunnel_for(request)
+    if sock is None:
+        return web.Response(status=410)
+    try:
+        seq = int(request.query["q"])
+    except (KeyError, ValueError):
+        return error("Bad request")
+    body = await request.text()
+    sock.feed(seq, [t for t in body.split("\n") if t and len(t) <= MAX_MESSAGE])
+    return web.Response(status=204)
+
+
+async def tunnel_poll(request):
+    """Answers with the number of the next frame, a new line, then the waiting frames one to a line."""
+    global relay_used
+    sock = tunnel_for(request)
+    if sock is None:
+        return web.Response(status=410)
+    try:
+        start = int(request.query["f"])
+    except (KeyError, ValueError):
+        return error("Bad request")
+    sock.seen = time.monotonic()
+    sock.acknowledge(start)
+    mine = asyncio.Event()
+    if sock.waiter is not None:
+        sock.waiter.set()   # an older poll that is still waiting gives way
+    sock.waiter = mine
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + TUNNEL_WAIT
+    current = True
+    try:
+        while not sock.out and not sock.closed and sock.waiter is mine:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            try:
+                await asyncio.wait_for(mine.wait(), remaining)
+            except asyncio.TimeoutError:
+                break
+            mine.clear()
+        current = sock.waiter is mine
+        # Only game frames waiting? Give a few more a moment to join them.
+        if current and sock.out and all(f[:1] == "~" for f in sock.out):
+            await asyncio.sleep(TUNNEL_BATCH)
+    finally:
+        if sock.waiter is mine:
+            sock.waiter = None
+    sock.seen = time.monotonic()
+    if sock.closed and not sock.out:
+        return web.Response(status=410)
+    frames = list(sock.out) if current else []
+    if current:
+        sock.sent = sock.base + len(sock.out)
+    body = f"{sock.base + len(frames)}\n" + "\n".join(frames)
+    relay_used += TUNNEL_OVERHEAD
+    response = web.Response(text=body, content_type="text/plain", headers={"Cache-Control": "no-store"})
+    if len(body) > 300:
+        response.enable_compression()
+    return response
+
+
+async def tunnel_close(request):
+    sock = tunnel_for(request)
+    if sock is not None:
+        await sock.close()
+    return web.Response(status=204)
+
+
 async def hand_over(lobby):
     peer_id = min(lobby["guests"])
     ws, name = lobby["guests"].pop(peer_id)
@@ -405,6 +629,12 @@ def make_lobby(data, name, ws):
 async def signaling(request):
     ws = web.WebSocketResponse(heartbeat=25, max_msg_size=MAX_MESSAGE)
     await ws.prepare(request)
+    await serve(ws)
+    return ws
+
+
+async def serve(ws):
+    """One player's connection, a websocket or an HttpSocket, from logging in to leaving."""
     name = lobby = peer_id = None
     meter = [0.0, 0]   # when this sender's current second began, and what it has relayed in it
     try:
@@ -413,7 +643,7 @@ async def signaling(request):
         name = user_for(first.get("token"))
         if not name:
             await send(ws, {"type": "error", "message": "Please log in again"})
-            return ws
+            return
         await send(ws, {"type": "ready"})
 
         async for message in ws:
@@ -476,7 +706,6 @@ async def signaling(request):
             if lobbies.get(lobby["id"]) is lobby:
                 await send(lobby["ws"], {"type": "left", "id": peer_id})
         await ws.close()
-    return ws
 
 
 # ---------------------------------------------------------------- app
@@ -495,11 +724,11 @@ async def cors(request, handler):
 
 async def health(request):
     players = sum(1 + len(lobby["guests"]) for lobby in lobbies.values())   # everyone in a lobby right now
-    return web.json_response({"ok": True, "players": players, "lobbies": len(lobbies), "relayed_mb": round(relay_used / 1_000_000, 1)})
+    return web.json_response({"ok": True, "players": players, "lobbies": len(lobbies), "tunnels": len(tunnels), "relayed_mb": round(relay_used / 1_000_000, 1)})
 
 
 def make_app():
-    app = web.Application(middlewares=[cors], client_max_size=4096)
+    app = web.Application(middlewares=[cors], client_max_size=256 * 1024)
     app.on_startup.append(load_accounts)
     app.router.add_get("/", health)
     app.router.add_post("/api/register", register)
@@ -509,6 +738,10 @@ def make_app():
     app.router.add_get("/api/friends", friends_list)
     app.router.add_post("/api/friends", friends_act)
     app.router.add_get("/ws", signaling)
+    app.router.add_post("/api/tunnel/open", tunnel_open)
+    app.router.add_post("/api/tunnel/send", tunnel_send)
+    app.router.add_get("/api/tunnel/poll", tunnel_poll)
+    app.router.add_post("/api/tunnel/close", tunnel_close)
     return app
 
 
