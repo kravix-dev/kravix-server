@@ -722,6 +722,17 @@ async def cors(request, handler):
     return response
 
 
+async def who_online(request):
+    """The usernames of everyone in a lobby right now, and which lobby. Names only: the same
+    thing the lobby list already shows about the host."""
+    people = []
+    for lobby in lobbies.values():
+        people.append({"name": lobby["host"], "lobby": lobby["name"], "host": True})
+        people.extend({"name": name, "lobby": lobby["name"], "host": False} for _, name in lobby["guests"].values())
+    people.sort(key=lambda p: p["name"].lower())
+    return web.json_response({"players": people[:200]})
+
+
 async def health(request):
     players = sum(1 + len(lobby["guests"]) for lobby in lobbies.values())   # everyone in a lobby right now
     return web.json_response({"ok": True, "players": players, "lobbies": len(lobbies), "tunnels": len(tunnels), "relayed_mb": round(relay_used / 1_000_000, 1)})
@@ -731,6 +742,7 @@ def make_app():
     app = web.Application(middlewares=[cors], client_max_size=256 * 1024)
     app.on_startup.append(load_accounts)
     app.router.add_get("/", health)
+    app.router.add_get("/api/online", who_online)
     app.router.add_post("/api/register", register)
     app.router.add_post("/api/login", login)
     app.router.add_post("/api/logout", logout)
